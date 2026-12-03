@@ -1,0 +1,11 @@
+__pycache__
+*.pyc
+.pytest_cache
+.venv
+venv
+test_app.py
+requirements-dev.txt
+README.md
+k8s
+.github
+.git
