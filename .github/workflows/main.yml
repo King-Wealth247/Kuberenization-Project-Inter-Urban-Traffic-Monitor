@@ -1,0 +1,87 @@
+name: ci-cd
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# a newer push on the same branch cancels the old run, except on main
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  build:
+    name: 1. build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check syntax
+        run: python -m compileall -q -x '/(\.git|\.venv|venv)/' .
+
+      - name: Build Docker image
+        run: docker build -t traffic-monitor:ci .
+
+      # port is taken from EXPOSE so this keeps working when the app moves to 3000
+      - name: Smoke test the container
+        run: |
+          PORT=$(docker inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}}{{end}}' traffic-monitor:ci | cut -d/ -f1)
+          echo "Image exposes port ${PORT}"
+          docker run -d --name smoke -p 8080:"${PORT}" traffic-monitor:ci
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8080/health > /dev/null; then echo "healthy after ${i}s"; break; fi
+            sleep 1
+          done
+          curl -sf -i http://localhost:8080/health
+          curl -sf http://localhost:8080/traffic | python -m json.tool | head -n 20
+          echo "Image size: $(docker image inspect traffic-monitor:ci --format '{{.Size}}' | awk '{printf "%.1f MB", $1/1024/1024}')"
+
+      - name: Container logs
+        if: always()
+        run: docker logs smoke || true
+
+  test:
+    name: 2. test
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run unit tests
+        run: python -m pytest -v --junitxml=test-results.xml
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results
+          path: test-results.xml
+          retention-days: 14
