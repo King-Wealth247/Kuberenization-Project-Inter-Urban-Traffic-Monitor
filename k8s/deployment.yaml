@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: traffic-monitor
+  labels:
+    app: traffic-monitor
+
+spec:
+  replicas: 2
+
+  selector:
+    matchLabels:
+      app: traffic-monitor
+
+  template:
+    metadata:
+      labels:
+        app: traffic-monitor
+
+    spec:
+      containers:
+        - name: traffic-monitor
+          image: kingwealth200/traffic-monitor:latest
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - containerPort: 5000
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 5000
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 3
