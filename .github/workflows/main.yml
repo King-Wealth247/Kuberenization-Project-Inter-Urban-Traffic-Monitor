@@ -1,0 +1,201 @@
+name: ci-cd
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# a newer push on the same branch cancels the old run, except on main
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  build:
+    name: 1. build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check syntax
+        run: python -m compileall -q -x '/(\.git|\.venv|venv)/' .
+
+      - name: Build Docker image
+        run: docker build -t traffic-monitor:ci .
+
+      # port is taken from EXPOSE so this keeps working when the app moves to 3000
+      - name: Smoke test the container
+        run: |
+          PORT=$(docker inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}}{{end}}' traffic-monitor:ci | cut -d/ -f1)
+          echo "Image exposes port ${PORT}"
+          docker run -d --name smoke -p 8080:"${PORT}" traffic-monitor:ci
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8080/health > /dev/null; then echo "healthy after ${i}s"; break; fi
+            sleep 1
+          done
+          curl -sf -i http://localhost:8080/health
+          curl -sf http://localhost:8080/traffic | python -m json.tool | head -n 20
+          echo "Image size: $(docker image inspect traffic-monitor:ci --format '{{.Size}}' | awk '{printf "%.1f MB", $1/1024/1024}')"
+
+      - name: Container logs
+        if: always()
+        run: docker logs smoke || true
+
+  test:
+    name: 2. test
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run unit tests
+        run: python -m pytest -v --junitxml=test-results.xml
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results
+          path: test-results.xml
+          retention-days: 14
+
+  # only main gets published, and only once IMAGE_NAME is set in the repo variables
+  push:
+    name: 3. push
+    needs: test
+    if: github.ref == 'refs/heads/main' && vars.IMAGE_NAME != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      image: ${{ steps.vars.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Image reference
+        id: vars
+        run: echo "image=${{ vars.IMAGE_NAME }}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+
+      # tag = full commit sha (no prefix) + latest
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ vars.IMAGE_NAME }}
+          tags: |
+            type=sha,format=long,prefix=
+            type=raw,value=latest
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: |
+          echo "### Image published" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '`${{ steps.vars.outputs.image }}`' >> "$GITHUB_STEP_SUMMARY"
+
+  # runs on our own machine (self-hosted runner) because GitHub can't reach minikube.
+  # switch it on/off with the DEPLOY_ENABLED repo variable
+  deploy:
+    name: 4. deploy
+    needs: push
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: [self-hosted, minikube]
+    timeout-minutes: 15
+    concurrency:
+      group: deploy-minikube
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: powershell
+    env:
+      IMAGE: ${{ needs.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check cluster access
+        run: |
+          kubectl config use-context minikube
+          kubectl get nodes
+          if (-not (Test-Path k8s)) { Write-Error "k8s/ folder not found"; exit 1 }
+
+      - name: Apply manifests
+        run: kubectl apply -f k8s/
+
+      - name: Set image to this commit
+        run: kubectl set image deployment/traffic-monitor "traffic-monitor=$env:IMAGE"
+
+      - name: Wait for rollout
+        run: kubectl rollout status deployment/traffic-monitor --timeout=180s
+
+      - name: Check 2/2 ready and right image
+        run: |
+          $ready = kubectl get deployment traffic-monitor -o jsonpath='{.status.readyReplicas}'
+          $image = kubectl get deployment traffic-monitor -o jsonpath='{.spec.template.spec.containers[0].image}'
+          Write-Host "readyReplicas=$ready image=$image"
+          if ($ready -ne '2') { Write-Error "expected 2 ready replicas, got $ready"; exit 1 }
+          if ($image -ne $env:IMAGE) { Write-Error "deployment is not running $env:IMAGE"; exit 1 }
+          kubectl get deployment,pods -l app=traffic-monitor -o wide
+
+      # call the service from inside the cluster, like a real client would
+      - name: Smoke test through the service
+        run: |
+          $name = "smoke-${{ github.run_id }}"
+          kubectl run $name --rm -i --restart=Never --image=curlimages/curl --command -- curl -sf http://traffic-monitor-svc/health
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Roll back if something failed
+        if: failure()
+        run: |
+          kubectl rollout undo deployment/traffic-monitor
+          kubectl rollout status deployment/traffic-monitor --timeout=180s
+
+      - name: Summary
+        if: success()
+        run: |
+          Add-Content $env:GITHUB_STEP_SUMMARY "### Deployed to minikube"
+          Add-Content $env:GITHUB_STEP_SUMMARY ""
+          Add-Content $env:GITHUB_STEP_SUMMARY "Image: ``$env:IMAGE`` - traffic-monitor READY 2/2"
