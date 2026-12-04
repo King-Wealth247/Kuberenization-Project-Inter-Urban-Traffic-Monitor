@@ -1,5 +1,7 @@
 # High-Availability Kubernetes Deployment & Self-Healing Demo
 
+[![ci-cd](https://github.com/King-Wealth247/Kuberenization-Project-Inter-Urban-Traffic-Monitor/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/King-Wealth247/Kuberenization-Project-Inter-Urban-Traffic-Monitor/actions/workflows/main.yml)
+
 A cloud-native DevOps project demonstrating **High Availability (HA)** and **automated pod self-healing** in Kubernetes using **Liveness and Readiness probes**, backed by an optimized Alpine container and a complete GitHub Actions CI/CD pipeline.
 
 ---
@@ -89,11 +91,31 @@ To demonstrate Kubernetes self-healing via **Liveness and Readiness probes**:
 
 ## 🔄 CI/CD Workflow
 
-Every `git push` triggers `.github/workflows/main.yml`, executing four stages:
-1. **Build:** Builds the Alpine Docker image.
-2. **Test:** Runs automated unit/integration and container health checks.
-3. **Push:** Tags and pushes the verified image to the container registry.
-4. **Deploy:** Applies updated manifests to the target Kubernetes cluster.
+Every `git push` (on any branch) triggers `.github/workflows/main.yml`. The jobs run one after the other, and if one fails the next ones don't run:
+
+| Job | Runs on | When | What it does |
+|---|---|---|---|
+| **1. build** | GitHub (ubuntu) | every push | installs the dependencies, checks the Python syntax, builds the Docker image, starts it and calls `/health` and `/traffic` |
+| **2. test** | GitHub (ubuntu) | after build | runs the pytest unit tests and keeps the report as an artifact |
+| **3. push** | GitHub (ubuntu) | after test, `main` only, once `IMAGE_NAME` is set | pushes the image to Docker Hub tagged with the commit SHA and `latest` |
+| **4. deploy** | self-hosted runner on the Minikube machine | after push, `main` only, when `DEPLOY_ENABLED=true` | `kubectl apply -f k8s/`, sets the image to the new SHA, waits for the rollout, checks 2/2 ready, rolls back if anything fails |
+
+Repository settings used by the pipeline (Settings → Secrets and variables → Actions):
+
+| Name | Type | Value |
+|---|---|---|
+| `REGISTRY_USERNAME` | secret | Docker Hub username |
+| `REGISTRY_TOKEN` | secret | Docker Hub access token (Read & Write) |
+| `IMAGE_NAME` | variable | `docker.io/<user>/traffic-monitor` |
+| `DEPLOY_ENABLED` | variable | `true` only when the self-hosted runner is online |
+
+If the runner is not available, the deploy job is skipped and the image can be deployed by hand:
+
+```bash
+kubectl apply -f k8s/
+kubectl set image deployment/traffic-monitor traffic-monitor=docker.io/<user>/traffic-monitor:<commit-sha>
+kubectl rollout status deployment/traffic-monitor
+```
 
 ---
 

@@ -136,3 +136,66 @@ jobs:
           echo "### Image published" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo '`${{ steps.vars.outputs.image }}`' >> "$GITHUB_STEP_SUMMARY"
+
+  # runs on our own machine (self-hosted runner) because GitHub can't reach minikube.
+  # switch it on/off with the DEPLOY_ENABLED repo variable
+  deploy:
+    name: 4. deploy
+    needs: push
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: [self-hosted, minikube]
+    timeout-minutes: 15
+    concurrency:
+      group: deploy-minikube
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: powershell
+    env:
+      IMAGE: ${{ needs.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check cluster access
+        run: |
+          kubectl config use-context minikube
+          kubectl get nodes
+          if (-not (Test-Path k8s)) { Write-Error "k8s/ folder not found"; exit 1 }
+
+      - name: Apply manifests
+        run: kubectl apply -f k8s/
+
+      - name: Set image to this commit
+        run: kubectl set image deployment/traffic-monitor "traffic-monitor=$env:IMAGE"
+
+      - name: Wait for rollout
+        run: kubectl rollout status deployment/traffic-monitor --timeout=180s
+
+      - name: Check 2/2 ready and right image
+        run: |
+          $ready = kubectl get deployment traffic-monitor -o jsonpath='{.status.readyReplicas}'
+          $image = kubectl get deployment traffic-monitor -o jsonpath='{.spec.template.spec.containers[0].image}'
+          Write-Host "readyReplicas=$ready image=$image"
+          if ($ready -ne '2') { Write-Error "expected 2 ready replicas, got $ready"; exit 1 }
+          if ($image -ne $env:IMAGE) { Write-Error "deployment is not running $env:IMAGE"; exit 1 }
+          kubectl get deployment,pods -l app=traffic-monitor -o wide
+
+      # call the service from inside the cluster, like a real client would
+      - name: Smoke test through the service
+        run: |
+          $name = "smoke-${{ github.run_id }}"
+          kubectl run $name --rm -i --restart=Never --image=curlimages/curl --command -- curl -sf http://traffic-monitor-svc/health
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Roll back if something failed
+        if: failure()
+        run: |
+          kubectl rollout undo deployment/traffic-monitor
+          kubectl rollout status deployment/traffic-monitor --timeout=180s
+
+      - name: Summary
+        if: success()
+        run: |
+          Add-Content $env:GITHUB_STEP_SUMMARY "### Deployed to minikube"
+          Add-Content $env:GITHUB_STEP_SUMMARY ""
+          Add-Content $env:GITHUB_STEP_SUMMARY "Image: ``$env:IMAGE`` - traffic-monitor READY 2/2"
