@@ -52,8 +52,8 @@ A cloud-native DevOps project demonstrating **High Availability (HA)** and **aut
 
 ### 1. Build & Run Locally with Docker
 ```bash
-docker build -t <your-dockerhub-username>/<app-name>:latest .
-docker run -p 8080:8080 <your-dockerhub-username>/<app-name>:latest
+docker build -t dsheryl/traffic-monitor:v1 .
+docker run -p 5000:5000 dsheryl/traffic-monitor:v1
 ```
 
 ### 2. Deploy to Local Kubernetes Cluster
