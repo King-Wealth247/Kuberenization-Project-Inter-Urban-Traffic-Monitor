@@ -98,7 +98,7 @@ Every `git push` (on any branch) triggers `.github/workflows/main.yml`. The jobs
 | **1. build** | GitHub (ubuntu) | every push | installs the dependencies, checks the Python syntax, builds the Docker image, starts it and calls `/health` and `/traffic` |
 | **2. test** | GitHub (ubuntu) | after build | runs the pytest unit tests and keeps the report as an artifact |
 | **3. push** | GitHub (ubuntu) | after test, `main` only, once `IMAGE_NAME` is set | pushes the image to Docker Hub tagged with the commit SHA and `latest` |
-| **4. deploy** | self-hosted runner on the Minikube machine | after push, `main` only, when `DEPLOY_ENABLED=true` | `kubectl apply -f k8s/`, sets the image to the new SHA, waits for the rollout, checks 2/2 ready, rolls back if anything fails |
+| **4. deploy** | self-hosted runner on the Minikube machine | after test, `main` only, when `DEPLOY_ENABLED=true` | `kubectl apply -f k8s/` (image `dsheryl/traffic-monitor:v1`), waits for the rollout, checks 2/2 ready and the image, calls the Service, rolls back if anything fails |
 
 Repository settings used by the pipeline (Settings → Secrets and variables → Actions):
 
@@ -109,12 +109,14 @@ Repository settings used by the pipeline (Settings → Secrets and variables →
 | `IMAGE_NAME` | variable | `docker.io/<user>/traffic-monitor` |
 | `DEPLOY_ENABLED` | variable | `true` only when the self-hosted runner is online |
 
-If the runner is not available, the deploy job is skipped and the image can be deployed by hand:
+The cluster runs the image `dsheryl/traffic-monitor:v1` (public on Docker Hub), set in `k8s/deployment.yaml`: container port 5000, liveness probe `GET /health`, readiness probe `GET /ready`, and a ClusterIP Service `traffic-monitor-svc` (port 80 → 5000).
+
+If the runner is not available, the deploy job is skipped and the same manifests can be applied by hand:
 
 ```bash
 kubectl apply -f k8s/
-kubectl set image deployment/traffic-monitor traffic-monitor=docker.io/<user>/traffic-monitor:<commit-sha>
 kubectl rollout status deployment/traffic-monitor
+kubectl get deployment traffic-monitor -o wide
 ```
 
 ---
