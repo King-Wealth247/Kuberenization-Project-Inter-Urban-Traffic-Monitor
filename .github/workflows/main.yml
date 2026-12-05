@@ -138,10 +138,12 @@ jobs:
           echo '`${{ steps.vars.outputs.image }}`' >> "$GITHUB_STEP_SUMMARY"
 
   # runs on our own machine (self-hosted runner) because GitHub can't reach minikube.
-  # switch it on/off with the DEPLOY_ENABLED repo variable
+  # switch it on/off with the DEPLOY_ENABLED repo variable.
+  # the image comes from k8s/deployment.yaml (dsheryl/traffic-monitor:v1), so this
+  # job does not wait for the push job
   deploy:
     name: 4. deploy
-    needs: push
+    needs: test
     if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
     runs-on: [self-hosted, minikube]
     timeout-minutes: 15
@@ -151,8 +153,6 @@ jobs:
     defaults:
       run:
         shell: powershell
-    env:
-      IMAGE: ${{ needs.push.outputs.image }}
     steps:
       - uses: actions/checkout@v7
 
@@ -162,11 +162,14 @@ jobs:
           kubectl get nodes
           if (-not (Test-Path k8s)) { Write-Error "k8s/ folder not found"; exit 1 }
 
+      - name: Read image from the manifest
+        run: |
+          $image = (Select-String -Path k8s/deployment.yaml -Pattern '^\s*image:\s*(\S+)').Matches[0].Groups[1].Value
+          Write-Host "image in k8s/deployment.yaml: $image"
+          Add-Content $env:GITHUB_ENV "IMAGE=$image"
+
       - name: Apply manifests
         run: kubectl apply -f k8s/
-
-      - name: Set image to this commit
-        run: kubectl set image deployment/traffic-monitor "traffic-monitor=$env:IMAGE"
 
       - name: Wait for rollout
         run: kubectl rollout status deployment/traffic-monitor --timeout=180s
