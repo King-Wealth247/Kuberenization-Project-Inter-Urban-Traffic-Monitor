@@ -5,42 +5,57 @@ metadata:
   name: traffic-monitor
   labels:
     app: traffic-monitor
-
 spec:
   replicas: 2
-
+  revisionHistoryLimit: 3
   selector:
     matchLabels:
       app: traffic-monitor
-
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # keep both pods serving while a new version comes up
+      maxUnavailable: 0
+      maxSurge: 1
   template:
     metadata:
       labels:
         app: traffic-monitor
-
     spec:
       containers:
         - name: traffic-monitor
-          image: kingwealth200/traffic-monitor:latest
+          image: dsheryl/traffic-monitor:v1
           imagePullPolicy: IfNotPresent
-
           ports:
-            - containerPort: 5000
-
-          livenessProbe:
-            httpGet:
-              path: /health
-              port: 5000
-            initialDelaySeconds: 10
-            periodSeconds: 10
-            timeoutSeconds: 2
-            failureThreshold: 3
-
+            - name: http
+              containerPort: 5000
+          env:
+            - name: READY_DELAY
+              value: "5"
+          # /ready answers 503 for the first 5s and after POST /crash
           readinessProbe:
             httpGet:
               path: /ready
               port: 5000
-            initialDelaySeconds: 1
-            periodSeconds: 2
-            timeoutSeconds: 2
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 1
             failureThreshold: 3
+          # /health answers 500 after POST /crash -> kubelet restarts the container
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false

@@ -11,14 +11,17 @@ My part was to automate everything that happens after a developer pushes code, a
 1. **build** the application and the Docker image on every push (FR-10);
 2. **test** it with the unit tests and stop the pipeline if one test fails (FR-11);
 3. **push** the image to Docker Hub, tagged with the commit SHA, only from `main` (FR-12);
-4. **deploy** the new image to our Minikube cluster when that is possible (FR-13).
+4. **deploy** the application to our Minikube cluster when that is possible (FR-13).
+
+The cluster runs the image built and pushed by the application part: `dsheryl/traffic-monitor:v1` (public on Docker Hub, port 5000, liveness on `/health`, readiness on `/ready`).
 
 ## 2. Analysis
 
 | Need | Consequence for the pipeline |
 |---|---|
 | Every change must be checked, on every branch | The workflow is triggered by `push` without a branch filter |
-| An image must never be published if the tests failed | The jobs are chained with `needs`: build → test → push → deploy |
+| Nothing must be published or deployed if the tests failed | The jobs are chained with `needs`: build → test, then push and deploy both wait for test |
+| The team already has a tested image on Docker Hub | The Deployment uses `dsheryl/traffic-monitor:v1`; the deploy job applies `k8s/` as it is and does not replace the image |
 | We must know which code runs in the cluster | The image tag is the full commit SHA (`github.sha`) |
 | Docker Hub credentials must not be in the repository | They are GitHub Actions secrets, read with `secrets.*` |
 | GitHub's servers cannot reach a Minikube cluster on our laptop | The deploy job runs on a self-hosted runner installed on the Minikube machine, and it can be switched off with a variable |
@@ -33,7 +36,7 @@ My part was to automate everything that happens after a developer pushes code, a
 | `1. build` | GitHub, ubuntu-latest | every push | checkout, Python 3.12, `pip install`, syntax check (`compileall`), `docker build`, smoke test of the container |
 | `2. test` | GitHub, ubuntu-latest | build succeeded | `pip install -r requirements-dev.txt`, `pytest`, upload of the JUnit report |
 | `3. push` | GitHub, ubuntu-latest | test succeeded, branch `main`, `IMAGE_NAME` set | Docker Hub login, build with Buildx, push `:<sha>` and `:latest` |
-| `4. deploy` | self-hosted runner (label `minikube`) | push succeeded, branch `main`, `DEPLOY_ENABLED=true` | `kubectl apply -f k8s/`, `kubectl set image`, `kubectl rollout status`, check 2/2 ready, smoke test through the Service, rollback if a step failed |
+| `4. deploy` | self-hosted runner (label `minikube`) | test succeeded, branch `main`, `DEPLOY_ENABLED=true` | read the image from `k8s/deployment.yaml`, `kubectl apply -f k8s/`, `kubectl rollout status`, check 2/2 ready and the image, smoke test through the Service, rollback if a step failed |
 
 ### 3.2 What happens for each kind of push
 
@@ -65,7 +68,8 @@ Some choices I made:
 - **pip cache** (`cache: pip` in `setup-python`): the dependencies are downloaded only once. The build job went from 35 s on the first run to 14 s.
 - **Image tags**: `docker/metadata-action` creates the tag with the full SHA (`type=sha,format=long,prefix=`) and `latest`, and adds OCI labels (source repository, commit, date).
 - **Buildx cache** (`type=gha`): the Docker layers are kept between runs.
-- **Deploy checks**: after the rollout, the job checks that `readyReplicas` is 2 and that the Deployment really uses the new image, then calls `http://traffic-monitor-svc/health` from a temporary curl pod. If one of these steps fails, `kubectl rollout undo` puts the previous version back.
+- **Deploy checks**: the job reads the image name from `k8s/deployment.yaml` (`dsheryl/traffic-monitor:v1`). After the rollout, it checks that `readyReplicas` is 2 and that the Deployment really uses that image, then calls `http://traffic-monitor-svc/health` from a temporary curl pod. If one of these steps fails, `kubectl rollout undo` puts the previous version back.
+- **Kubernetes manifests** (`k8s/`): Deployment `traffic-monitor` with 2 replicas, container port 5000, readiness probe `GET /ready` (delay 5 s, period 5 s) and liveness probe `GET /health` (delay 15 s, period 10 s), `maxUnavailable: 0` so both pods keep serving during an update; Service `traffic-monitor-svc` of type ClusterIP, port 80 → 5000.
 
 Versions of the actions used: `actions/checkout@v7`, `actions/setup-python@v7`, `actions/upload-artifact@v7`, `docker/setup-buildx-action@v4`, `docker/login-action@v4`, `docker/metadata-action@v6`, `docker/build-push-action@v7`.
 
@@ -99,7 +103,7 @@ Each run started automatically a few seconds after `git push` (TC-11). The push 
 
 ### 5.4 Deployment
 
-[To do when `k8s/` is ready: manual deployment of the SHA image, and the deploy job run with the runner online.]
+[To do: manual deployment of `dsheryl/traffic-monitor:v1` with `kubectl apply -f k8s/`, and the deploy job run with the runner online.]
 
 ![Deploy job](images/tc12-deploy-job.png)
 
@@ -110,6 +114,7 @@ Each run started automatically a few seconds after `git push` (TC-11). The push 
 | GitHub's servers cannot connect to Minikube | The cluster is only on our local machine | Self-hosted runner on the Minikube PC, and a manual deployment when it is off |
 | The runner as a Windows service cannot use `kubectl` | The service account does not have our kubeconfig | Start the runner with `run.cmd` under our own Windows user |
 | The push job must not fail before Docker Hub is configured | The secrets did not exist yet | The job only runs when the `IMAGE_NAME` variable is set |
+| The deploy job first replaced the image with our own SHA image | The team decided to deploy the image already pushed by the application part | The deploy job now applies `k8s/` as it is (`dsheryl/traffic-monitor:v1`) and only waits for the test job |
 | [...] | [...] | [...] |
 
 ## 7. Technical skills used
